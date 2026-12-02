@@ -1,0 +1,9 @@
+# Normalise line endings in the repo; check out each file type the way its
+# interpreter needs. A .sh with CRLF fails under bash with a confusing error.
+* text=auto
+*.sh   text eol=lf
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+*.db   binary
+*.png  binary

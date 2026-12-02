@@ -1,0 +1,269 @@
+# ============================================================================
+# Project mapping.
+#
+# Everything REDCap-specific lives here. The pipeline code holds no field
+# names, no diagnosis vocabulary, no site conventions -- point it at a
+# different REDCap project by writing a different file.
+#
+# Two rules govern this file:
+#   1. DEFAULT DENY. A source field that is not named here is never requested
+#      from REDCap and can never reach the portal.
+#   2. Nothing here overrides the identifier gate. REDCap's own `identifier`
+#      flag still blocks a field unless it is declared `derive` or `publish`.
+# ============================================================================
+
+project:
+  name: 10-417 Comprehensive Patient-Centric Neuro-Oncology
+  id_prefix: "10-417"
+
+# ---------------------------------------------------------------------------
+# Subject identity
+# ---------------------------------------------------------------------------
+subject_id:
+  from: record_num
+  # Record numbers are "<SITE>_<number>", e.g. BWH_1234. Whitespace is
+  # tolerated because at least one real record is entered as "BCH_ 12196".
+  parse: '^\s*(?P<site>[A-Za-z]+)\s*[_-]\s*0*(?P<number>\d+)\s*$'
+  # -> 10-417-1234
+  format: "{id_prefix}-{number}"
+  # The site would otherwise be discarded by the reformat. Keep it as data.
+  site_field: enrolling_site
+  # Registration numbers are meant to be globally unique across sites. As of
+  # 2026-08-24 seven are not (see data/collisions.txt); the study team is
+  # correcting them in REDCap. Until then the load fails rather than merging
+  # two patients into one id.
+  #   fail  - refuse the load, naming the conflicting records  [current]
+  # Alternatives if the duplicates turn out to be legitimate:
+  #   change subject_id.format to "{id_prefix}-{site}-{number}" to qualify
+  #   every id by site, or add the stray records to subject_id.exclude.
+  on_collision: fail
+
+  # Rows that are not patients. Matched case-insensitively against the whole
+  # record number, and reported by name at load time so an exclusion can
+  # never quietly grow into a silent data loss.
+  exclude:
+    - '^BWH_TEST$'
+    - '^Date of Last Contact'
+
+  # Known site misspellings, normalised so the site facet stays clean.
+  site_aliases:
+    BHC: BCH
+
+# ---------------------------------------------------------------------------
+# Day zero. Every stored time is an integer offset from this date.
+# ---------------------------------------------------------------------------
+index_date:
+  from: first_date_of_diagnosis      # "Date of First Pathological Diagnosis"
+  fallback: [dodx_mri, dodx_sx]
+  keep_year_as: diagnosis_year
+
+# ---------------------------------------------------------------------------
+# Repeating instruments
+# ---------------------------------------------------------------------------
+# `render` drives the timeline view without the client knowing what a
+# specimen is:  point = a moment (drawn as a tick), span = a duration (a bar).
+instruments:
+  subject:
+    form: demographics
+    repeating: false
+  specimen:
+    form: specimens
+    labels: ["specimens", "Specimens (Surgery/Pathology)"]
+    title: Surgeries
+    render: point
+    color: ink
+  treatment:
+    form: systemic_treatment
+    labels: ["systemic_treatment", "Systemic Treatment"]
+    title: Systemic treatment
+    render: span
+    color: series
+    color_by: agent
+  radiation:
+    form: radiation_treatment
+    labels: ["radiation_treatment", "Radiation Treatment"]
+    title: Radiation
+    render: span
+    color: accent
+
+# ---------------------------------------------------------------------------
+# Outcome. Declares how to build a survival endpoint from mapped values, so
+# the Kaplan-Meier code needs no knowledge of this project's field names.
+# ---------------------------------------------------------------------------
+outcome:
+  # portal keys, in preference order; first non-null wins
+  duration_from: [death_day, last_contact_day]
+  event_from: vital_status
+  # This project's vocabulary is Alive | Expired | Lost to Follow-Up.
+  # "Lost to Follow-Up" is deliberately absent: it censors, it is not an event.
+  # Synonyms are kept so the same block ports to a project that spells it
+  # differently; `app.etl.inspect` fails if none of them match the dictionary.
+  event_values: [Expired, Deceased, Dead, Died]
+
+# ---------------------------------------------------------------------------
+# Which fields the Overview charts show, and what survival can be split by.
+# Both are just portal keys -- the frontend reads them from /meta/fields.
+# ---------------------------------------------------------------------------
+views:
+  overview:
+    - primary_diagnosis
+    - idh_status
+    - mgmt_status
+    - agent
+    - who_grade
+  stratify_by:
+    - idh_status
+    - mgmt_status
+    - who_grade
+    - primary_diagnosis
+    - sex
+  histogram: age_at_diagnosis
+  table:
+    - subject_id
+    - primary_diagnosis
+    - who_grade
+    - idh_status
+    - mgmt_status
+    - age_at_diagnosis
+    - sex
+    - vital_status
+
+# ---------------------------------------------------------------------------
+# Rollups: summarise an event field onto the subject.
+#
+# A subject has one row but many events, so anything shown per-subject -- a
+# table column, a survival stratum -- has to be reduced first. `agg` is one of
+# first | last | any | min | max.
+# ---------------------------------------------------------------------------
+rollups:
+  who_grade:
+    from: specimen.specimen_grade
+    agg: first
+    label: WHO grade
+    group: Disease
+  has_wsi_any:
+    from: specimen.has_wsi
+    agg: any
+    label: Any digital slides
+    group: Available material
+
+# ---------------------------------------------------------------------------
+# Fields.
+#
+#   to:      portal column (core schema)
+#   extra:   portal key stored in the JSON extras column
+#   derive:  read, converted, not stored as-is
+#              day_offset | age | year | bool | int
+#   publish: an identifier-flagged field published by explicit decision
+#
+# `label` and `group` drive the filter UI, so adding a field here makes it
+# queryable without touching any code.
+# ---------------------------------------------------------------------------
+fields:
+
+  subject:
+    record_num:                 {publish: true, to: subject_id, label: Subject}
+    hospital:                   {to: institution, label: Institution, group: Demographics}
+    gender:                     {to: sex, label: Sex, group: Demographics}
+    race:                       {to: race, label: Race, group: Demographics}
+    ethnicity:                  {to: ethnicity, label: Ethnicity, group: Demographics}
+    age_dx_pathology:           {derive: age, to: age_at_diagnosis, label: Age at diagnosis, group: Demographics, unit: years}
+    dob:                        {derive: age_fallback}
+
+    patient_level_dx:           {to: primary_diagnosis, label: Diagnosis, group: Disease}
+    overall_patient_idh_status: {to: idh_status, label: IDH status, group: Disease}
+    patient_mgmt_status:        {to: mgmt_status, label: MGMT promoter, group: Disease}
+    pt_level_molecular_driver:  {to: molecular_driver, label: Molecular driver, group: Disease}
+
+    vital_status:               {to: vital_status, label: Vital status, group: Outcome}
+    dod:                        {derive: day_offset, to: death_day, label: Days to death, group: Outcome}
+    date_last_contact:          {derive: day_offset, to: last_contact_day, label: Days to last contact, group: Outcome}
+
+  specimen:
+    procedure_date:             {derive: day_offset, to: start_day, label: Days from diagnosis, group: Procedures}
+    procedure_location:         {to: site, label: Procedure site, group: Procedures}
+    surgery_type:               {to: surgery_type, label: Surgery type, group: Procedures}
+    tumor_status:               {to: tumor_status, label: Tumor status, group: Procedures}
+    resection_size:             {extra: tissue_adequacy, label: Tumor tissue adequacy, group: Procedures}
+    primary_met:                {extra: primary_or_met, label: Primary or metastasis, group: Disease}
+
+    summarized_dx:              {to: summarized_diagnosis, label: Integrated research diagnosis, group: Disease}
+    dx_grade:                   {extra: specimen_grade, label: WHO grade (this specimen), group: Disease}
+    overall_grade:              {extra: grade_band, label: High or low grade, group: Disease}
+
+    idh_ihc_status:             {extra: idh_ihc, label: IDH IHC, group: Molecular}
+    idh_seq_status:             {extra: idh_seq, label: IDH sequencing, group: Molecular}
+    mgmt_status:                {to: mgmt_status, label: MGMT (specimen), group: Molecular}
+    codeleted_1p_19q_yn:        {extra: codel_1p19q, label: 1p/19q codeletion, group: Molecular}
+    h3k27ihcperformed:          {extra: h3k27m_ihc, label: H3K27M IHC, group: Molecular}
+    braf_v600e:                 {extra: braf_v600e, label: BRAF V600E IHC, group: Molecular}
+
+    wsi:                        {derive: bool, to: has_wsi, label: Digital slides available, group: Available material}
+    digital_inclusion:          {derive: bool, to: has_wsi, label: Case scanned, group: Available material}
+    wgs:                        {derive: bool, to: has_wgs, label: WGS available, group: Available material}
+    rna:                        {derive: bool, to: has_rna, label: RNAseq available, group: Available material}
+    tissue_dist:                {derive: bool, to: has_tissue, label: Banked tissue available, group: Available material}
+
+  treatment:
+    drugsdrug_1:                {to: agent, label: Systemic agent, group: Treatment}
+    drug_type:                  {extra: drug_type, label: Drug type, group: Treatment}
+    drugs_startdt_drug:         {derive: day_offset, to: start_day, label: Days to treatment start, group: Treatment}
+    drugs_enddt_drug:           {derive: day_offset, to: end_day}
+    drugsdrug_ct_yn:            {derive: bool, to: on_clinical_trial, label: Treated on a trial, group: Treatment}
+    drugsdrug_dc_reason:        {to: discontinuation_reason, label: Reason stopped, group: Treatment}
+    cycles_drug:                {extra: cycles, label: Cycles administered, group: Treatment}
+
+  radiation:
+    rtx_site:                   {to: site, label: Radiation site, group: Treatment}
+    brainspec:                  {to: modality, label: Type of brain RT, group: Treatment}
+    rtx_startdate:              {derive: day_offset, to: start_day}
+    rtx_enddate:                {derive: day_offset, to: end_day}
+    rtx_dose:                   {derive: int, to: dose_cgy, label: Radiation dose, group: Treatment, unit: cGy}
+    rtx_fractions:              {derive: int, to: fractions, label: Fractions, group: Treatment}
+
+# ---------------------------------------------------------------------------
+# Never request these, whatever the dictionary says.
+#
+# The identifier gate already blocks REDCap's flagged fields. This list is for
+# the ones it misses -- unflagged accessions, external specimen ids, free text,
+# and piping fields that interpolate PHI into their own label.
+# ---------------------------------------------------------------------------
+never_request:
+  # Free text from the path report. Removed 2026-08-24 after the post-load
+  # audit found narrative values carrying a date and a physician's name.
+  # summarized_dx is the controlled equivalent and has better coverage
+  # (75% of specimens vs 57%), so nothing of research value is lost.
+  dx_path: free-text path report narrative; use summarized_dx instead
+  piped_phi: descriptive field whose label pipes in MRNs and patient name
+  renter_record_num: record number re-entry
+  id_10043: identifier from a linked study
+  outside_hospital_accession: pathology accession
+  brightseq_beacon_accession: pathology accession
+  acgh_accesion: pathology accession
+  fusion_panel_accession_num: pathology accession
+  nih_global_methylation_accession: pathology accession
+  accession_chargeback_other: pathology accession
+  smid_wgs_t: external sequencing id
+  smid_wgs_n: external sequencing id
+  smid_rna_t: external sequencing id
+  smid_rna_n: external sequencing id
+  wgs_bam_t: filesystem path
+  wgs_bam_n: filesystem path
+  rna_bam_t: filesystem path
+  rna_bam_n: filesystem path
+  tb_id_tumor: tissue bank id
+  tb_id_blood: tissue bank id
+  tb_vial_label: tissue bank id
+  cpdm_id: internal specimen id
+  bt_num: internal specimen id
+  label_tube_cpdm: internal specimen label
+  wsi_name: slide image filenames
+  patient_dem_notes: free text
+  procedure_notes: free text
+  tx_hx_notes: free text
+  drug_information: free text
+  rtx_comments: free text
+  camd_chargeback_notes: free text
+  consult_slides_status: free text
+  patient_idh_decription: free text
+  other_notable_mutations: free text

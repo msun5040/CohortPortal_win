@@ -1,0 +1,23 @@
+# Secrets -- never commit. Copy .env.example to .env and fill it in by hand.
+.env
+
+# Everything under data/ is machine-local: the portal database (accounts, API
+# key hashes, audit log), the cached REDCap dictionary, collisions.txt (real
+# record numbers) and load logs. Move portal.db between machines out of band.
+data/
+
+# Environments and build output
+.venv/
+venv/
+node_modules/
+dist/
+frontend/tsconfig.tsbuildinfo
+__pycache__/
+*.pyc
+*.log
+
+# Local tool state
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
+desktop.ini

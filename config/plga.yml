@@ -1,0 +1,558 @@
+# ============================================================================
+# Project mapping.
+#
+# Everything REDCap-specific lives here. The pipeline code holds no field
+# names, no diagnosis vocabulary, no site conventions -- point it at a
+# different REDCap project by writing a different file.
+#
+# Two rules govern this file:
+#   1. DEFAULT DENY. A source field that is not named here is never requested
+#      from REDCap and can never reach the portal.
+#   2. Nothing here overrides the identifier gate. REDCap's own `identifier`
+#      flag still blocks a field unless it is declared `derive` or `publish`.
+# ============================================================================
+
+project:
+  name: Pediatric Low-Grade Glioma Registry
+  short_name: PLGA
+  id_prefix: "PLGA"
+
+# ---------------------------------------------------------------------------
+# Subject identity
+# ---------------------------------------------------------------------------
+subject_id:
+  from: record_num
+  # Record numbers are "<SITE>_<number>", e.g. BWH_1234. Whitespace is
+  # tolerated because at least one real record is entered as "BCH_ 12196".
+  parse: '^\s*(?P<site>[A-Za-z]+)\s*[_-]\s*0*(?P<number>\d+)\s*$'
+  # -> 10-417-1234
+  format: "{id_prefix}-{number}"
+  # The site would otherwise be discarded by the reformat. Keep it as data.
+  site_field: enrolling_site
+  # Registration numbers are meant to be globally unique across sites. As of
+  # 2026-08-24 seven are not (see data/collisions.txt); the study team is
+  # correcting them in REDCap. Until then the load fails rather than merging
+  # two patients into one id.
+  #   fail  - refuse the load, naming the conflicting records  [current]
+  # Alternatives if the duplicates turn out to be legitimate:
+  #   change subject_id.format to "{id_prefix}-{site}-{number}" to qualify
+  #   every id by site, or add the stray records to subject_id.exclude.
+  on_collision: fail
+
+  # Rows that are not patients. Matched case-insensitively against the whole
+  # record number, and reported by name at load time so an exclusion can
+  # never quietly grow into a silent data loss.
+  exclude:
+    - '^BWH_TEST$'
+    - '^Date of Last Contact'
+
+  # Known site misspellings, normalised so the site facet stays clean.
+  site_aliases:
+    BHC: BCH
+
+# ---------------------------------------------------------------------------
+# Day zero. Every stored time is an integer offset from this date.
+# ---------------------------------------------------------------------------
+index_date:
+  from: first_date_of_diagnosis      # "Date of First Pathological Diagnosis"
+  fallback: [dodx_mri, dodx_sx]
+  keep_year_as: diagnosis_year
+
+# ---------------------------------------------------------------------------
+# Repeating instruments
+# ---------------------------------------------------------------------------
+# `render` drives the timeline view without the client knowing what a
+# specimen is:  point = a moment (drawn as a tick), span = a duration (a bar).
+instruments:
+  subject:
+    form: demographics
+    repeating: false
+  specimen:
+    form: specimens
+    labels: ["specimens", "Specimens (Surgery/Pathology)"]
+    title: Surgeries
+    render: point
+    color: ink
+  treatment:
+    form: systemic_treatment
+    labels: ["systemic_treatment", "Systemic Treatment"]
+    title: Systemic treatment
+    render: span
+    color: series
+    color_by: agent
+  radiation:
+    form: radiation_treatment
+    labels: ["radiation_treatment", "Radiation Treatment"]
+    title: Radiation
+    render: span
+    color: accent
+
+# ---------------------------------------------------------------------------
+# Outcome. Declares how to build a survival endpoint from mapped values, so
+# the Kaplan-Meier code needs no knowledge of this project's field names.
+# ---------------------------------------------------------------------------
+outcome:
+  # portal keys, in preference order; first non-null wins
+  duration_from: [death_day, last_contact_day]
+  event_from: vital_status
+  # This project's vocabulary is Alive | Expired | Lost to Follow-Up.
+  # "Lost to Follow-Up" is deliberately absent: it censors, it is not an event.
+  # Synonyms are kept so the same block ports to a project that spells it
+  # differently; `app.etl.inspect` fails if none of them match the dictionary.
+  event_values: [Expired, Deceased, Dead, Died]
+
+# ---------------------------------------------------------------------------
+# Which fields the Overview charts show, and what survival can be split by.
+# Both are just portal keys -- the frontend reads them from /meta/fields.
+# ---------------------------------------------------------------------------
+views:
+  overview:
+    - primary_diagnosis
+    - molecular_driver
+    - who_grade
+    - agent
+    - specimen_site
+  stratify_by:
+    - molecular_driver
+    - primary_diagnosis
+    - sex
+    - age_at_diagnosis_group
+  histogram: age_at_diagnosis
+  table:
+    - subject_id
+    - primary_diagnosis
+    - molecular_driver
+    - age_at_diagnosis
+    - sex
+    - vital_status
+    - n_specimen
+
+
+# ---------------------------------------------------------------------------
+# Rollups: summarise an event field onto the subject.
+#
+# A subject has one row but many events, so anything shown per-subject -- a
+# table column, a survival stratum -- has to be reduced first. `agg` is one of
+# first | last | any | min | max.
+# ---------------------------------------------------------------------------
+rollups:
+  who_grade:
+    from: specimen.specimen_grade
+    agg: first
+    label: WHO grade
+    group: Disease
+  has_wsi_any:
+    from: specimen.has_wsi
+    agg: any
+    label: Any digital slides
+    group: Available material
+
+# ---------------------------------------------------------------------------
+# Fields.
+#
+#   to:      portal column (core schema)
+#   extra:   portal key stored in the JSON extras column
+#   derive:  read, converted, not stored as-is
+#              day_offset | age | year | bool | int
+#   publish: an identifier-flagged field published by explicit decision
+#
+# `label` and `group` drive the filter UI, so adding a field here makes it
+# queryable without touching any code.
+# ---------------------------------------------------------------------------
+fields:
+
+  subject:
+    record_num:                 {publish: true, to: subject_id, label: Subject}
+    hospital:                   {to: institution, label: Institution, group: Demographics}
+    gender:                     {to: sex, label: Sex, group: Demographics}
+    race:                       {to: race, label: Race, group: Demographics}
+    ethnicity:                  {to: ethnicity, label: Ethnicity, group: Demographics}
+    age_dx_pathology:           {derive: age, to: age_at_diagnosis, label: Age at diagnosis, group: Demographics, unit: years}
+    dob:                        {derive: age_fallback}
+
+    patient_level_dx:           {to: primary_diagnosis, label: Diagnosis, group: Disease}
+    pt_level_molecular_driver:  {to: molecular_driver, label: Molecular driver, group: Disease}
+
+    vital_status:               {to: vital_status, label: Vital status, group: Outcome}
+    dod:                        {derive: day_offset, to: death_day, label: Days to death, group: Outcome}
+    date_last_contact:          {derive: day_offset, to: last_contact_day, label: Days to last contact, group: Outcome}
+
+  specimen:
+    procedure_date:             {derive: day_offset, to: start_day, label: Days from diagnosis, group: Procedures}
+    procedure_location:         {to: site, label: Procedure site, group: Procedures}
+    surgery_type:               {to: surgery_type, label: Surgery type, group: Procedures}
+    tumor_status:               {to: tumor_status, label: Tumor status, group: Procedures}
+    resection_size:             {extra: tissue_adequacy, label: Tumor tissue adequacy, group: Procedures}
+    primary_met:                {extra: primary_or_met, label: Primary or metastasis, group: Disease}
+
+    summarized_dx:              {to: summarized_diagnosis, label: Integrated research diagnosis, group: Disease}
+    dx_grade:                   {extra: specimen_grade, label: WHO grade (this specimen), group: Disease}
+    overall_grade:              {extra: grade_band, label: High or low grade, group: Disease}
+
+    braf_v600e:                 {extra: braf_v600e, label: BRAF V600E IHC, group: Molecular}
+    braf_v600e_seq:             {extra: braf_v600e_seq, label: BRAF V600E sequencing, group: Molecular}
+    braf_fusion:                {extra: braf_fusion, label: BRAF fusion, group: Molecular}
+
+    wsi:                        {derive: bool, to: has_wsi, label: Digital slides available, group: Available material}
+    digital_inclusion:          {derive: bool, to: has_wsi, label: Case scanned, group: Available material}
+    wgs:                        {derive: bool, to: has_wgs, label: WGS available, group: Available material}
+    rna:                        {derive: bool, to: has_rna, label: RNAseq available, group: Available material}
+    tissue_dist:                {derive: bool, to: has_tissue, label: Banked tissue available, group: Available material}
+
+  treatment:
+    drugsdrug_1:                {to: agent, label: Systemic agent, group: Treatment}
+    drug_type:                  {extra: drug_type, label: Drug type, group: Treatment}
+    drugs_startdt_drug:         {derive: day_offset, to: start_day, label: Days to treatment start, group: Treatment}
+    drugs_enddt_drug:           {derive: day_offset, to: end_day}
+    drugsdrug_ct_yn:            {derive: bool, to: on_clinical_trial, label: Treated on a trial, group: Treatment}
+    drugsdrug_dc_reason:        {to: discontinuation_reason, label: Reason stopped, group: Treatment}
+    cycles_drug:                {extra: cycles, label: Cycles administered, group: Treatment}
+
+  radiation:
+    rtx_site:                   {to: site, label: Radiation site, group: Treatment}
+    brainspec:                  {to: modality, label: Type of brain RT, group: Treatment}
+    rtx_startdate:              {derive: day_offset, to: start_day}
+    rtx_enddate:                {derive: day_offset, to: end_day}
+    rtx_dose:                   {derive: int, to: dose_cgy, label: Radiation dose, group: Treatment, unit: cGy}
+    rtx_fractions:              {derive: int, to: fractions, label: Fractions, group: Treatment}
+
+# ---------------------------------------------------------------------------
+# Never request these, whatever the dictionary says.
+#
+# The identifier gate already blocks REDCap's flagged fields. This list is for
+# the ones it misses -- unflagged accessions, external specimen ids, free text,
+# and piping fields that interpolate PHI into their own label.
+# ---------------------------------------------------------------------------
+never_request:
+  # Free text from the path report. Removed 2026-08-24 after the post-load
+  # audit found narrative values carrying a date and a physician's name.
+  # summarized_dx is the controlled equivalent and has better coverage
+  # (75% of specimens vs 57%), so nothing of research value is lost.
+  dx_path: free-text path report narrative; use summarized_dx instead
+  piped_phi: descriptive field whose label pipes in MRNs and patient name
+  renter_record_num: record number re-entry
+  id_10043: identifier from a linked study
+  outside_hospital_accession: pathology accession
+  brightseq_beacon_accession: pathology accession
+  acgh_accesion: pathology accession
+  fusion_panel_accession_num: pathology accession
+  nih_global_methylation_accession: pathology accession
+  accession_chargeback_other: pathology accession
+  smid_wgs_t: external sequencing id
+  smid_wgs_n: external sequencing id
+  smid_rna_t: external sequencing id
+  smid_rna_n: external sequencing id
+  wgs_bam_t: filesystem path
+  wgs_bam_n: filesystem path
+  rna_bam_t: filesystem path
+  rna_bam_n: filesystem path
+  tb_id_tumor: tissue bank id
+  tb_id_blood: tissue bank id
+  tb_vial_label: tissue bank id
+  cpdm_id: internal specimen id
+  bt_num: internal specimen id
+  label_tube_cpdm: internal specimen label
+  wsi_name: slide image filenames
+  patient_dem_notes: free text
+  procedure_notes: free text
+  tx_hx_notes: free text
+  drug_information: free text
+  rtx_comments: free text
+  camd_chargeback_notes: free text
+  consult_slides_status: free text
+  patient_idh_decription: free text
+  other_notable_mutations: free text
+
+# ---------------------------------------------------------------------------
+# Demo data.
+#
+# This instance is a DEMONSTRATION. No REDCap record is stored in it.
+# Patients are generated from the project's data dictionary, and the
+# distributions below reproduce aggregate counts from the 10-417 REDCap, so
+# the diagnosis and driver figures on screen match the real cohort while no
+# real record exists in this database.
+#
+# Source: 10-417 REDCap, pulled 2026-12-01 (aggregates only).
+#   Cohort:    every BCH_ record (Boston Children's) whose Neuro Tissue Bank
+#              patient-level diagnosis is a low-grade glioma, plus records
+#              with that field blank or "Other" whose Sample-Level Integrated
+#              Research Diagnosis is a low-grade glioma.  n = 798
+#              (786 by tissue-bank dx, 12 by integrated dx only)
+#   Diagnosis: integrated (specimen) histology first, so e.g. a pilocytic
+#              astrocytoma recorded as "LGG, Unidentified Driver" counts as
+#              pilocytic; otherwise the tissue-bank diagnosis.
+#   Driver:    Overall Patient Molecular Driver, falling back to what the
+#              tissue-bank diagnosis itself asserts (e.g. "Pilocytic
+#              Astrocytoma, BRAF-Rearrangement Positive").
+# Prior figure (one year earlier, different scheme): n = 745.
+# ---------------------------------------------------------------------------
+synthetic:
+  n_subjects: 798
+  seed: 417
+  sites: [BCH]   # every patient in this cohort is a BCH_ record
+
+  # Rows per instrument per patient, exact. Treatment rows are one per
+  # distinct agent (repeat courses of the same drug are not counted twice).
+  # Radiation is not declared and stays at 1-3 rows at random.
+  events:
+    specimen:
+      "0": 47
+      "1": 517
+      "2": 158
+      "3": 53
+      "4": 16
+      "5": 5
+      "6": 2
+    treatment:
+      "0": 740
+      "1": 11
+      "2": 12
+      "3": 11
+      "4": 3
+      "5": 4
+      "6": 5
+      "7": 2
+      "8": 4
+      "9": 3
+      "13": 2
+      "14": 1
+
+  fields:
+    primary_diagnosis:
+      counts:
+        "Pilocytic Astrocytoma": 297
+        "Low Grade Glioma, NOS": 268
+        "Ganglioglioma": 77
+        "Dysembryoplastic Neuroepithelial Tumor (DNET)": 44
+        "Low Grade Glioma, NOS (Imaging Only, No Biopsy)": 39
+        "Diffuse Astrocytoma, IDH Mutant, WHO Grade 2": 18
+        "Oligodendroglioma, WHO Grade 2": 15
+        "Angiocentric Glioma": 14
+        "Pleomorphic Xanthoastrocytoma": 11
+        "Central Neurocytoma": 9
+        "Subependymal Giant Cell Astrocytoma": 6
+
+    # Declared per diagnosis, so the diagnosis x driver table is exact rather
+    # than two independent marginals.
+    molecular_driver:
+      given:
+        field: primary_diagnosis
+      counts_by:
+        "Pilocytic Astrocytoma":
+          "BRAF fusion/rearrangement": 130
+          "No driver identified": 94
+          "BRAF, other alteration": 45
+          "NF1": 9
+          "BRAF V600E": 8
+          "FGFR alteration": 6
+          "Other MAPK alteration": 4
+          "NTRK alteration": 1
+        "Low Grade Glioma, NOS":
+          "No driver identified": 117
+          "FGFR alteration": 38
+          "BRAF V600E": 33
+          "BRAF, other alteration": 20
+          "NF1": 18
+          "BRAF fusion/rearrangement": 14
+          "PDGFRA": 9
+          "Other MAPK alteration": 8
+          "MYB/MYBL1 alteration": 4
+          "Other non-MAPK alteration": 4
+          "NTRK alteration": 3
+        "Ganglioglioma":
+          "BRAF V600E": 51
+          "No driver identified": 24
+          "BRAF, other alteration": 2
+        "Dysembryoplastic Neuroepithelial Tumor (DNET)":
+          "No driver identified": 22
+          "FGFR alteration": 16
+          "MYB/MYBL1 alteration": 1
+          "NF1": 1
+          "Other non-MAPK alteration": 1
+          "BRAF fusion/rearrangement": 1
+          "BRAF, other alteration": 1
+          "PDGFRA": 1
+        "Low Grade Glioma, NOS (Imaging Only, No Biopsy)":
+          "Not tested": 39
+        "Diffuse Astrocytoma, IDH Mutant, WHO Grade 2":
+          "No driver identified": 18
+        "Oligodendroglioma, WHO Grade 2":
+          "No driver identified": 15
+        "Angiocentric Glioma":
+          "MYB/MYBL1 alteration": 10
+          "No driver identified": 3
+          "BRAF fusion/rearrangement": 1
+        "Pleomorphic Xanthoastrocytoma":
+          "BRAF V600E": 10
+          "No driver identified": 1
+        "Central Neurocytoma":
+          "No driver identified": 9
+        "Subependymal Giant Cell Astrocytoma":
+          "No driver identified": 6
+
+    # Age at first pathological diagnosis, exact counts by whole year.
+    # "" = not recorded (48 patients). Ages 90+ do not occur here.
+    age_at_diagnosis:
+      counts:
+        "0": 27
+        "1": 57
+        "2": 52
+        "3": 36
+        "4": 47
+        "5": 35
+        "6": 38
+        "7": 33
+        "8": 41
+        "9": 32
+        "10": 41
+        "11": 33
+        "12": 36
+        "13": 44
+        "14": 39
+        "15": 45
+        "16": 32
+        "17": 38
+        "18": 23
+        "19": 13
+        "20": 2
+        "21": 3
+        "22": 1
+        "23": 1
+        "25": 1
+        "": 48
+
+    # Recorded sex. The one patient recorded as X (Non-Binary) is shown as not
+    # recorded (""): suppression is off in this demo, and a cell of one on a
+    # characteristic this rare is the kind the main portal would hide.
+    sex:
+      counts:
+        "Male": 439
+        "Female": 358
+        "": 1
+
+    # Systemic agents, as PATIENTS who received each (what the Overview chart
+    # reports). Only 58 of 798 patients have any systemic treatment
+    # recorded in REDCap, which likely reflects data entry rather than
+    # treatment rates.
+    agent:
+      scope: treatment
+      per_subject:
+        "Carboplatin(Paraplat, Paraplatin)": 45
+        "Vincristine(Oncovin, Vincosid, Vincrex)": 43
+        "Bevacizumab(Avastin, Anti-Vegf Rhumab, Rhumab Vegf)": 19
+        "Lomustine(CeeNU)": 16
+        "Everolimus(Afinitor, Zortress, RAD 001)": 16
+        "Temozolomide(Temodar, Methazolastone)": 14
+        "Vinblastine(Velban,Velsar)": 14
+        "Procarbazine Hydrochloride(Matulane)": 12
+        "Thioguanine(Tabloid,Tabloid brand thioguanine,Tioguanine)": 10
+        "Irinotecan Hydrochloride(Camptosar, CPT-11)": 8
+        "Thalidomide(Synovir, Thalomid)": 7
+        "Trametinib(Mekinist, GSK1120212)": 7
+        "Cyclophosphamide(Clafen,Cytoxan,Neosar)": 6
+        "Etoposide(Toposar, VePesid)": 6
+        "Dactinomycin(Actinomycin D,Cosmogen)": 4
+        "Other": 3
+        "Fenofibrate": 3
+        "Tovorafenib(DAY-101, TAK-580, BIIB-024, MLN-2480)": 2
+        "Irinotecan Liposome(Onivyde)": 2
+        "Binimetinib(Mektovi, MEK-162)": 2
+        "Topotecan Hydrochloride(Hycamtin,SKF S-104864-A)": 1
+        "Olaparib(Lynparza, PARP Inhibitor AZD2281)": 1
+        "Cisplatin(Platinol, Platinol AQ)": 1
+        "Dabrafenib(Tafinlar, GSK2118436, GSK-2118436A)": 1
+
+    # WHO grade as recorded on each specimen, as each patient's sequence in
+    # surgical order ("-" = not recorded). Sequences rather than independent
+    # counts, so both the per-patient WHO grade rollup (first recorded grade)
+    # and the per-specimen filter are exact. Grade III/IV values are kept as
+    # recorded in REDCap.
+    specimen_grade:
+      scope: specimen
+      sequences:
+        "-": 210
+        "I": 164
+        "Equivocally I-II (or generally 'low-grade')": 83
+        "II": 32
+        "N/A": 24
+        "III": 2
+        "Intermediate": 2
+        "- | -": 43
+        "I | I": 34
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 9
+        "Equivocally I-II (or generally 'low-grade') | I": 9
+        "II | II": 9
+        "I | Equivocally I-II (or generally 'low-grade')": 7
+        "I | -": 6
+        "- | I": 3
+        "Equivocally I-II (or generally 'low-grade') | -": 3
+        "Equivocally I-II (or generally 'low-grade') | II": 3
+        "Equivocally I-II (or generally 'low-grade') | N/A": 3
+        "I | II": 3
+        "II | Equivocally I-II (or generally 'low-grade')": 3
+        "N/A | Equivocally I-II (or generally 'low-grade')": 3
+        "N/A | I": 3
+        "Equivocally I-II (or generally 'low-grade') | III": 2
+        "III | IV": 2
+        "- | Equivocally I-II (or generally 'low-grade')": 1
+        "- | II": 1
+        "I | N/A": 1
+        "II | -": 1
+        "II | III": 1
+        "II | N/A": 1
+        "III | Equivocally III-IV (or generally 'high-grade')": 1
+        "III | III": 1
+        "Intermediate | Equivocally I-II (or generally 'low-grade')": 1
+        "Intermediate | Intermediate": 1
+        "N/A | IV": 1
+        "N/A | Intermediate": 1
+        "N/A | N/A": 1
+        "- | - | -": 10
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I": 4
+        "I | I | I": 4
+        "N/A | N/A | N/A": 4
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 3
+        "Equivocally I-II (or generally 'low-grade') | I | I": 3
+        "N/A | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 3
+        "N/A | I | -": 2
+        "Equivocally I-II (or generally 'low-grade') | - | -": 1
+        "Equivocally I-II (or generally 'low-grade') | - | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | -": 1
+        "Equivocally I-II (or generally 'low-grade') | I | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | I | N/A": 1
+        "Equivocally I-II (or generally 'low-grade') | II | II": 1
+        "Equivocally I-II (or generally 'low-grade') | N/A | Equivocally I-II (or generally 'low-grade')": 1
+        "I | I | -": 1
+        "I | I | Equivocally I-II (or generally 'low-grade')": 1
+        "I | I | N/A": 1
+        "II | - | -": 1
+        "II | Equivocally I-II (or generally 'low-grade') | -": 1
+        "II | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 1
+        "II | Equivocally I-II (or generally 'low-grade') | I": 1
+        "II | II | Equivocally I-II (or generally 'low-grade')": 1
+        "II | II | II": 1
+        "II | III | III": 1
+        "IV | II | -": 1
+        "N/A | I | Equivocally I-II (or generally 'low-grade')": 1
+        "N/A | N/A | Equivocally I-II (or generally 'low-grade')": 1
+        "- | - | - | -": 2
+        "N/A | N/A | I | N/A": 2
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | N/A": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I | I": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | II | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | N/A | Equivocally I-II (or generally 'low-grade')": 1
+        "I | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 1
+        "I | I | Equivocally I-II (or generally 'low-grade') | I": 1
+        "I | I | I | I": 1
+        "I | N/A | N/A | Equivocally I-II (or generally 'low-grade')": 1
+        "II | - | - | I": 1
+        "II | I | N/A | I": 1
+        "II | II | II | II": 1
+        "- | - | - | - | -": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I | N/A | -": 1
+        "II | II | III | - | III": 1
+        "N/A | I | I | I | N/A": 1
+        "Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade')": 1
+        "Equivocally I-II (or generally 'low-grade') | I | Equivocally I-II (or generally 'low-grade') | Equivocally I-II (or generally 'low-grade') | I | -": 1
